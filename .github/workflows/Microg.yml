@@ -1,0 +1,118 @@
+name: "microG weekly patched build"
+
+on:
+  schedule:
+    - cron: "30 21 * * 6"   # Sunday 03:00 IST
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if this tag was already released"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: microg-weekly
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
+
+      - name: Checkout microG sources
+        uses: actions/checkout@v7
+        with:
+          repository: microg/GmsCore
+          fetch-depth: 0
+
+      - name: Pick latest tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          TAG=$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9.]+$' | sed -n 1p)
+          test -n "$TAG"
+          git checkout --detach "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG already released, nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check signing secrets
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: test -n "$KEYSTORE_B64" || { echo "::error::Add KEYSTORE_B64, KEYSTORE_PASSWORD and KEY_ALIAS secrets"; exit 1; }
+
+      - name: Patch out the fused location provider
+        if: steps.tag.outputs.skip != 'true'
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("play-services-location/core/provider/src/main/AndroidManifest.xml")
+          s, n = re.subn(
+              r'[ \t]*<service\s+android:name="org\.microg\.gms\.location\.provider\.FusedLocationProviderService".*?</service>\n',
+              "", p.read_text(), flags=re.S)
+          if n != 1:
+              raise SystemExit(f"Patch failed: expected 1 match, got {n}")
+          p.write_text(s)
+          PY
+          git diff
+          # keep the official version name/code (no "-dirty" suffix)
+          git update-index --assume-unchanged play-services-location/core/provider/src/main/AndroidManifest.xml
+
+      - name: Setup Java
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        if: steps.tag.outputs.skip != 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build GmsCore and Companion
+        if: steps.tag.outputs.skip != 'true'
+        run: ./gradlew :play-services-core:assembleVtmDefaultRelease :vending-app:assembleDefaultRelease
+
+      - name: Sign APKs
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          mkdir dist
+          for apk in play-services-core/build/outputs/apk/vtmDefault/release/*.apk \
+                     vending-app/build/outputs/apk/default/release/*.apk; do
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+              --ks "$RUNNER_TEMP/release.jks" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEYSTORE_PASSWORD \
+              --out "dist/$(basename "$apk")" "$apk"
+          done
+          rm "$RUNNER_TEMP/release.jks"
+          rm -f dist/*.idsig
+
+      - name: Publish release
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/*.apk -R "$GITHUB_REPOSITORY" \
+              --title "microG $TAG (no fused provider)" \
+              --notes "Upstream $TAG with FusedLocationProviderService removed."
+          fi
