@@ -56,7 +56,6 @@ jobs:
           python3 - <<'PY'
           import re, pathlib, subprocess
 
-          LOC = "play-services-location/core/src/main/kotlin/org/microg/gms/location/"
           changed = set()
 
           def sub(path, pattern, repl, count=1):
@@ -84,7 +83,8 @@ jobs:
                   changed.add(str(p))
 
           # 2. Block them in the final merged APKs too (libraries can add their own)
-          remove = "".join(f'    <uses-permission android:name="android.permission.{x}" tools:node="remove" />\n' for x in PERMS)
+          # tools:ignore stops release lint failing on the ACCESS_MOCK_LOCATION line
+          remove = "".join(f'    <uses-permission android:name="android.permission.{x}" tools:node="remove" tools:ignore="MockLocation" />\n' for x in PERMS)
           # Bluetooth scanning (passkeys) must not depend on location
           ble = ('    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"\n'
                  '        android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />\n')
@@ -94,33 +94,18 @@ jobs:
                   sub(path, r"<manifest\b", '<manifest xmlns:tools="http://schemas.android.com/tools"')
               sub(path, r"([ \t]*<application\b)", lambda m: extra + "\n" + m[1])
 
-          # 3. Drop the whole network/fused/geocoder provider module
+          # 3. Leave out the provider module, so its fused/network/geocoder
+          #    services never appear in the APK manifest
           sub("play-services-core/build.gradle",
               r"[ \t]*defaultRuntimeOnly project\(':play-services-location-core-provider'\)\n", "")
 
-          # 4. Never touch GPS or the system network provider, never ask for permission
-          m = LOC + "manager/LocationManager.kt"
-          top(m, "private fun updateLocationRequests()", "return")
-          top(m, "private suspend fun ensurePermissions(): Boolean", "return false")
-
-          # 5. Never hand out a location, and delete the cached one already on the phone
-          c = LOC + "manager/LastLocationCapsule.kt"
-          top(c, "fun getLocation(effectiveGranularity: @Granularity Int, maxUpdateAgeMillis: Long = Long.MAX_VALUE): Location?", "return null")
-          top(c, "fun start()", "file.delete()\n        return")
-          top(c, "fun fetchFromSystem()", "return")
-          sub(c, r"LocationAvailability\.AVAILABLE", "LocationAvailability.UNAVAILABLE", 2)
-
-          # 6. Apps asking to "turn on location" get a silent no
-          sub(LOC + "settings/LocationSettingsCheckerActivity.kt",
-              r"(super\.onCreate\(savedInstanceState\)\n)",
-              lambda m: m[1] + "        finishResult(RESULT_CANCELED)\n        return\n")
-
-          # 7. Stop microG's own screens from nagging for location
-          ui = "play-services-core/src/main/java/org/microg/gms/ui/"
-          sub(ui + "SelfCheckFragment.java", r"[ \t]*permissions\.add\(ACCESS_\w*LOCATION\);\n", "", 3)
-          sub(ui + "Conditions.java", r"ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION, (?=READ_EXTERNAL)", "")
-
-          # 8. Passkey QR sign-in must not require location
+          # 4. Three small code fixes that the manifest cannot do
+          manager = "play-services-location/core/src/main/kotlin/org/microg/gms/location/manager/"
+          # delete the location already cached on the phone by an older install
+          top(manager + "LastLocationCapsule.kt", "fun start()", "file.delete()")
+          # don't open a permission screen every time an app asks for location
+          top(manager + "LocationManager.kt", "private suspend fun ensurePermissions(): Boolean", "return false")
+          # passkey QR sign-in must not wait for a permission that can't be granted
           sub("play-services-fido/core/src/main/kotlin/org/microg/gms/fido/core/ui/QrCodeFragment.kt",
               r"[ \t]*if \(ContextCompat\.checkSelfPermission\(\s*requireContext\(\), Manifest\.permission\.ACCESS_FINE_LOCATION\s*\) != PackageManager\.PERMISSION_GRANTED\s*\) \{\s*requiredPermissions\.add\(Manifest\.permission\.ACCESS_FINE_LOCATION\)\s*\}\n",
               "", 2)
