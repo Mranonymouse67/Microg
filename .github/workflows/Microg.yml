@@ -50,22 +50,85 @@ jobs:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: test -n "$KEYSTORE_B64" || { echo "::error::Add KEYSTORE_B64, KEYSTORE_PASSWORD and KEY_ALIAS secrets"; exit 1; }
 
-      - name: Patch out the fused location provider
+      - name: Remove all location access
         if: steps.tag.outputs.skip != 'true'
         run: |
           python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path("play-services-location/core/provider/src/main/AndroidManifest.xml")
-          s, n = re.subn(
-              r'[ \t]*<service\s+android:name="org\.microg\.gms\.location\.provider\.FusedLocationProviderService".*?</service>\n',
-              "", p.read_text(), flags=re.S)
-          if n != 1:
-              raise SystemExit(f"Patch failed: expected 1 match, got {n}")
-          p.write_text(s)
-          PY
-          git diff
+          import re, pathlib, subprocess
+
+          LOC = "play-services-location/core/src/main/kotlin/org/microg/gms/location/"
+          changed = set()
+
+          def sub(path, pattern, repl, count=1):
+              p = pathlib.Path(path)
+              s, n = re.subn(pattern, repl, p.read_text())
+              if n != count:
+                  raise SystemExit(f"Patch failed: {path}: {pattern!r}: expected {count}, got {n}")
+              p.write_text(s)
+              changed.add(path)
+
+          def top(path, signature, code):
+              # insert code as the first statement of a function
+              sub(path, "(" + re.escape(signature) + r" *\{\n)", lambda m: m[1] + "        " + code + "\n")
+
+          PERMS = ["ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION",
+                   "ACCESS_MEDIA_LOCATION", "ACCESS_LOCATION_EXTRA_COMMANDS", "ACCESS_MOCK_LOCATION",
+                   "LOCATION_HARDWARE", "INSTALL_LOCATION_PROVIDER", "FOREGROUND_SERVICE_LOCATION"]
+
+          # 1. Delete every location <uses-permission> from every manifest
+          tag = re.compile(r'[ \t]*<uses-permission\b[^>]*"android\.permission\.(?:' + "|".join(PERMS) + r')"[^>]*/>\n')
+          for p in pathlib.Path(".").rglob("AndroidManifest.xml"):
+              s, n = tag.subn("", p.read_text())
+              if n:
+                  p.write_text(s)
+                  changed.add(str(p))
+
+          # 2. Block them in the final merged APKs too (libraries can add their own)
+          remove = "".join(f'    <uses-permission android:name="android.permission.{x}" tools:node="remove" />\n' for x in PERMS)
+          # Bluetooth scanning (passkeys) must not depend on location
+          ble = ('    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"\n'
+                 '        android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />\n')
+          for path, extra in (("play-services-core/src/main/AndroidManifest.xml", remove + ble),
+                              ("vending-app/src/main/AndroidManifest.xml", remove)):
+              if "xmlns:tools" not in pathlib.Path(path).read_text():
+                  sub(path, r"<manifest\b", '<manifest xmlns:tools="http://schemas.android.com/tools"')
+              sub(path, r"([ \t]*<application\b)", lambda m: extra + "\n" + m[1])
+
+          # 3. Drop the whole network/fused/geocoder provider module
+          sub("play-services-core/build.gradle",
+              r"[ \t]*defaultRuntimeOnly project\(':play-services-location-core-provider'\)\n", "")
+
+          # 4. Never touch GPS or the system network provider, never ask for permission
+          m = LOC + "manager/LocationManager.kt"
+          top(m, "private fun updateLocationRequests()", "return")
+          top(m, "private suspend fun ensurePermissions(): Boolean", "return false")
+
+          # 5. Never hand out a location, and delete the cached one already on the phone
+          c = LOC + "manager/LastLocationCapsule.kt"
+          top(c, "fun getLocation(effectiveGranularity: @Granularity Int, maxUpdateAgeMillis: Long = Long.MAX_VALUE): Location?", "return null")
+          top(c, "fun start()", "file.delete()\n        return")
+          top(c, "fun fetchFromSystem()", "return")
+          sub(c, r"LocationAvailability\.AVAILABLE", "LocationAvailability.UNAVAILABLE", 2)
+
+          # 6. Apps asking to "turn on location" get a silent no
+          sub(LOC + "settings/LocationSettingsCheckerActivity.kt",
+              r"(super\.onCreate\(savedInstanceState\)\n)",
+              lambda m: m[1] + "        finishResult(RESULT_CANCELED)\n        return\n")
+
+          # 7. Stop microG's own screens from nagging for location
+          ui = "play-services-core/src/main/java/org/microg/gms/ui/"
+          sub(ui + "SelfCheckFragment.java", r"[ \t]*permissions\.add\(ACCESS_\w*LOCATION\);\n", "", 3)
+          sub(ui + "Conditions.java", r"ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION, (?=READ_EXTERNAL)", "")
+
+          # 8. Passkey QR sign-in must not require location
+          sub("play-services-fido/core/src/main/kotlin/org/microg/gms/fido/core/ui/QrCodeFragment.kt",
+              r"[ \t]*if \(ContextCompat\.checkSelfPermission\(\s*requireContext\(\), Manifest\.permission\.ACCESS_FINE_LOCATION\s*\) != PackageManager\.PERMISSION_GRANTED\s*\) \{\s*requiredPermissions\.add\(Manifest\.permission\.ACCESS_FINE_LOCATION\)\s*\}\n",
+              "", 2)
+
           # keep the official version name/code (no "-dirty" suffix)
-          git update-index --assume-unchanged play-services-location/core/provider/src/main/AndroidManifest.xml
+          subprocess.run(["git", "update-index", "--assume-unchanged", *sorted(changed)], check=True)
+          print("\n".join(sorted(changed)))
+          PY
 
       - name: Setup Java
         if: steps.tag.outputs.skip != 'true'
@@ -81,6 +144,18 @@ jobs:
       - name: Build GmsCore and Companion
         if: steps.tag.outputs.skip != 'true'
         run: ./gradlew :play-services-core:assembleVtmDefaultRelease :vending-app:assembleDefaultRelease
+
+      - name: Verify no location permissions
+        if: steps.tag.outputs.skip != 'true'
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          for apk in play-services-core/build/outputs/apk/vtmDefault/release/*.apk \
+                     vending-app/build/outputs/apk/default/release/*.apk; do
+            perms=$("$AAPT2" dump permissions "$apk")
+            if echo "$perms" | grep -E "^uses-permission.*(LOCATION_HARDWARE|LOCATION_PROVIDER|ACCESS_[A-Z_]*LOCATION|FOREGROUND_SERVICE_LOCATION)"; then
+              echo "::error::$apk still requests location"; exit 1
+            fi
+          done
 
       - name: Sign APKs
         if: steps.tag.outputs.skip != 'true'
@@ -113,6 +188,6 @@ jobs:
             gh release upload "$TAG" dist/*.apk --clobber -R "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" dist/*.apk -R "$GITHUB_REPOSITORY" \
-              --title "microG $TAG (no fused provider)" \
-              --notes "Upstream $TAG with FusedLocationProviderService removed."
+              --title "microG $TAG (no location)" \
+              --notes "Upstream $TAG with all location access removed."
           fi
