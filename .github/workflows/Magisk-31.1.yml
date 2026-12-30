@@ -1,0 +1,753 @@
+name: Build sky Magisk
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Official Magisk release tag
+        required: true
+        default: v31.1
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Release tags only
+        run: echo "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+' || { echo "not a release tag"; exit 1; }
+      - name: Magisk source (official repo, this tag)
+        uses: actions/checkout@v6
+        with:
+          repository: topjohnwu/Magisk
+          ref: refs/tags/${{ inputs.tag }}
+          submodules: recursive
+      - name: Write the sky patches
+        run: |
+          mkdir -p skyrepo/sky/recovery/META-INF/com/google/android/ skyrepo/sky/recovery/bin
+          cat > skyrepo/sky/sky-app.patch <<'SKY_EOF_0'
+          diff --git a/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashScreen.kt b/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashScreen.kt
+          index d2f10b3..5d35b0b 100644
+          --- a/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashScreen.kt
+          +++ b/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashScreen.kt
+          @@ -13,6 +13,15 @@ import androidx.compose.material3.TopAppBar
+           import androidx.compose.material3.TopAppBarDefaults
+           import androidx.compose.runtime.Composable
+           import androidx.compose.runtime.getValue
+          +import androidx.compose.foundation.text.KeyboardOptions
+          +import androidx.compose.material3.AlertDialog
+          +import androidx.compose.material3.OutlinedTextField
+          +import androidx.compose.material3.TextButton
+          +import androidx.compose.runtime.mutableStateOf
+          +import androidx.compose.runtime.remember
+          +import androidx.compose.runtime.setValue
+          +import androidx.compose.ui.text.input.KeyboardType
+          +import androidx.compose.ui.text.input.PasswordVisualTransformation
+           import androidx.compose.ui.Modifier
+           import androidx.compose.ui.res.painterResource
+           import androidx.compose.ui.res.stringResource
+          @@ -40,6 +49,30 @@ fun FlashScreen(
+                   viewModel.saveLog()
+               }
+           
+          +    val locked by viewModel.locked.collectAsStateWithLifecycle()
+          +    if (locked && !viewModel.isInterrupted) {
+          +        var pin by remember { mutableStateOf("") }
+          +        var wrong by remember { mutableStateOf(false) }
+          +        AlertDialog(
+          +            onDismissRequest = onBack,
+          +            title = { Text("Safety PIN") },
+          +            text = {
+          +                OutlinedTextField(
+          +                    value = pin,
+          +                    onValueChange = { pin = it; wrong = false },
+          +                    isError = wrong,
+          +                    singleLine = true,
+          +                    visualTransformation = PasswordVisualTransformation(),
+          +                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+          +                )
+          +            },
+          +            confirmButton = {
+          +                TextButton(onClick = { wrong = !viewModel.enterPin(pin) }) { Text("OK") }
+          +            },
+          +            dismissButton = { TextButton(onClick = onBack) { Text("Cancel") } },
+          +        )
+          +    }
+          +
+               val exitConfirmDialog = rememberConfirmDialog(onConfirm = onBack)
+               val exitTitle = stringResource(CoreR.string.running_exit_title)
+               val exitMessage = stringResource(CoreR.string.running_exit_msg)
+          diff --git a/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashViewModel.kt b/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashViewModel.kt
+          index cef5585..22c62e4 100644
+          --- a/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashViewModel.kt
+          +++ b/app/apk/src/main/java/com/topjohnwu/magisk/ui/flash/FlashViewModel.kt
+          @@ -82,15 +82,28 @@ class FlashViewModel(private val savedState: SavedStateHandle) : BaseViewModel()
+                   }
+               }
+           
+          +    // Flasher is off until the safety PIN is entered. Stops accidents only, not root.
+          +    private val pinOk = CompletableDeferred<Unit>()
+          +    private val _locked = MutableStateFlow(true)
+          +    val locked: StateFlow<Boolean> = _locked.asStateFlow()
+          +
+          +    fun enterPin(pin: String): Boolean {
+          +        if (pin != SAFETY_PIN) return false
+          +        _locked.value = false
+          +        pinOk.complete(Unit)
+          +        return true
+          +    }
+          +
+               // --- Actions ---
+           
+               fun startFlashing() {
+          -        savedState[KEY_STARTED] = true
+                   val action = flashAction
+                   val uri = flashUri
+                   val usb = usbDevice
+           
+                   viewModelScope.launch {
+          +            pinOk.await()
+          +            savedState[KEY_STARTED] = true
+                       when (action) {
+                           Const.Value.FLASH_ZIP -> {
+                               uri ?: return@launch
+          @@ -214,6 +227,7 @@ class FlashViewModel(private val savedState: SavedStateHandle) : BaseViewModel()
+               fun restartPressed() = reboot()
+           
+               companion object {
+          +        private const val SAFETY_PIN = "676769"
+                   private const val KEY_STARTED = "started"
+               }
+           }
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/tasks/MagiskInstaller.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/tasks/MagiskInstaller.kt
+          index 9c1284d..f139160 100644
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/tasks/MagiskInstaller.kt
+          +++ b/app/core/src/main/java/com/topjohnwu/magisk/core/tasks/MagiskInstaller.kt
+          @@ -488,16 +488,21 @@ abstract class MagiskInstallImpl protected constructor(
+               protected suspend fun patchFile(file: Uri, usbDeviceName: String? = null) =
+                   extractFiles() && processFile(file, usbDeviceName)
+           
+          -    protected suspend fun direct() = findImage() && extractFiles() && patchBoot() && flashBoot()
+          +    protected suspend fun direct() = blocked()
+           
+          -    protected suspend fun secondSlot() =
+          -        findSecondary() && extractFiles() && patchBoot() && flashBoot() && postOTA()
+          +    protected suspend fun secondSlot() = blocked()
+           
+               protected suspend fun fixEnv() = extractFiles() && "fix_env $installDir".sh().isSuccess
+           
+          -    protected fun restore() = findImage() && "restore_imgs $targetImage".sh().isSuccess
+          +    protected fun restore() = blocked()
+           
+          -    protected fun uninstall() = "run_uninstaller $AppApkPath".sh().isSuccess
+          +    protected fun uninstall() = blocked()
+          +
+          +    // sky test ROM build: the app never writes a boot partition
+          +    private fun blocked(): Boolean {
+          +        console.add("! Disabled in this build. Use the sky recovery zip.")
+          +        return false
+          +    }
+           
+               @WorkerThread
+               protected abstract suspend fun operations(): Boolean
+          SKY_EOF_0
+          cat > skyrepo/sky/sky-contain.patch <<'SKY_EOF_1'
+          diff --git a/app/apk/src/main/java/com/topjohnwu/magisk/ui/home/HomeScreen.kt b/app/apk/src/main/java/com/topjohnwu/magisk/ui/home/HomeScreen.kt
+          index 024fe4b..6f27ab5 100644
+          --- a/app/apk/src/main/java/com/topjohnwu/magisk/ui/home/HomeScreen.kt
+          +++ b/app/apk/src/main/java/com/topjohnwu/magisk/ui/home/HomeScreen.kt
+          @@ -298,10 +298,7 @@ private fun RebootButton(
+                   if (showUserspace) {
+                       add(RebootOption(CoreR.string.reboot_userspace, Icons.Default.Refresh) { reboot("userspace") })
+                   }
+          -        add(RebootOption(CoreR.string.reboot_recovery, Icons.Default.Build) { reboot("recovery") })
+                   add(RebootOption(CoreR.string.reboot_bootloader, Icons.Default.Android) { reboot("bootloader") })
+          -        add(RebootOption(CoreR.string.reboot_download, Icons.Default.Download) { reboot("download") })
+          -        add(RebootOption(CoreR.string.reboot_edl, Icons.Default.Memory) { reboot("edl") })
+                   if (showSafeMode) {
+                       add(RebootOption(CoreR.string.reboot_safe_mode, Icons.Default.Security) {
+                           val newVal = if (safeModeEnabled >= 2) 0 else 2
+          diff --git a/scripts/app_functions.sh b/scripts/app_functions.sh
+          index 7edec9b..2608297 100644
+          --- a/scripts/app_functions.sh
+          +++ b/scripts/app_functions.sh
+          @@ -17,9 +17,6 @@ env_check() {
+             if [ "$2" -ge 25000 ]; then
+               [ -f "$MAGISKBIN/magiskpolicy" ] || return 1
+             fi
+          -  if [ "$2" -ge 25210 ]; then
+          -    [ -b "$MAGISKTMP/.magisk/device/preinit" ] || [ -b "$MAGISKTMP/.magisk/block/preinit" ] || return 2
+          -  fi
+             grep -xqF "MAGISK_VER='$1'" "$MAGISKBIN/util_functions.sh" || return 3
+             grep -xqF "MAGISK_VER_CODE=$2" "$MAGISKBIN/util_functions.sh" || return 3
+             return 0
+          diff --git a/scripts/boot_patch.sh b/scripts/boot_patch.sh
+          index e04f2e3..6833de5 100644
+          --- a/scripts/boot_patch.sh
+          +++ b/scripts/boot_patch.sh
+          @@ -162,7 +162,8 @@ fi
+           
+           ui_print "- Patching ramdisk"
+           
+          -$BOOTMODE && [ -z "$PREINITDEVICE" ] && PREINITDEVICE=$(./magisk --preinit-device)
+          +# sky fork: never pick a pre-init partition; Magisk would write to it (persist is real)
+          +PREINITDEVICE=
+           
+           # Compress to save precious ramdisk space
+           ./magiskboot compress=xz magisk magisk.xz
+          diff --git a/scripts/util_functions.sh b/scripts/util_functions.sh
+          index a9d7bfd..10f7eca 100644
+          --- a/scripts/util_functions.sh
+          +++ b/scripts/util_functions.sh
+          @@ -403,6 +403,9 @@ find_boot_image() {
+           }
+           
+           flash_image() {
+          +  # sky fork: Magisk scripts never write an image to a device
+          +  ui_print "! flash_image is disabled in this build"
+          +  return 2
+             local CMD1
+             case "$1" in
+               *.gz) CMD1="gzip -d < '$1' 2>/dev/null";;
+          SKY_EOF_1
+          cat > skyrepo/sky/sky-offline.patch <<'SKY_EOF_2'
+          diff --git a/app/apk/src/main/java/com/topjohnwu/magisk/ui/MainActivity.kt b/app/apk/src/main/java/com/topjohnwu/magisk/ui/MainActivity.kt
+          index 9410192..e0b82c9 100644
+          --- a/app/apk/src/main/java/com/topjohnwu/magisk/ui/MainActivity.kt
+          +++ b/app/apk/src/main/java/com/topjohnwu/magisk/ui/MainActivity.kt
+          @@ -112,13 +112,6 @@ class MainActivity : ComponentActivity(), SplashScreenHost {
+               override fun onCreateUi(savedInstanceState: Bundle?) {
+                   showUnsupportedMessage()
+           
+          -        // Only ask on startup, not every time the activity is recreated
+          -        if (savedInstanceState == null && Config.checkUpdate) {
+          -            extension.withPermission(Manifest.permission.POST_NOTIFICATIONS) {
+          -                Config.checkUpdate = it
+          -            }
+          -        }
+          -
+                   val initialTab = getRequestedTab(intent) ?: Tab.HOME.ordinal
+           
+                   setContent {
+          diff --git a/app/apk/src/main/java/com/topjohnwu/magisk/ui/settings/SettingsScreen.kt b/app/apk/src/main/java/com/topjohnwu/magisk/ui/settings/SettingsScreen.kt
+          index 88fefc8..7b6791a 100644
+          --- a/app/apk/src/main/java/com/topjohnwu/magisk/ui/settings/SettingsScreen.kt
+          +++ b/app/apk/src/main/java/com/topjohnwu/magisk/ui/settings/SettingsScreen.kt
+          @@ -315,58 +315,6 @@ private fun AppSettingsSection(
+                   shape = RoundedCornerShape(20.dp),
+                   colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+               ) {
+          -        // Update Channel
+          -        SettingsDropdown(
+          -            title = stringResource(CoreR.string.settings_update_channel_title),
+          -            items = stringArrayResource(CoreR.array.update_channel).asList(),
+          -            selectedIndex = uiState.selectedUpdateChannelIndex,
+          -            onSelectedIndexChange = onUpdateChannelSelected
+          -        )
+          -
+          -        // Update Channel URL (for custom channel)
+          -        if (uiState.isCustomChannel) {
+          -            HorizontalDivider(
+          -                modifier = Modifier.padding(horizontal = 16.dp),
+          -                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+          -            )
+          -            SettingsArrow(
+          -                title = stringResource(CoreR.string.settings_update_custom),
+          -                summary = uiState.customChannelUrl.ifBlank { null },
+          -                onClick = onOpenCustomUrlDialog
+          -            )
+          -        }
+          -
+          -        HorizontalDivider(
+          -            modifier = Modifier.padding(horizontal = 16.dp),
+          -            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+          -        )
+          -
+          -        // DoH Toggle
+          -        SettingsSwitch(
+          -            title = stringResource(CoreR.string.settings_doh_title),
+          -            summary = stringResource(CoreR.string.settings_doh_description),
+          -            checked = uiState.dohEnabled,
+          -            onCheckedChange = onToggleDoh
+          -        )
+          -
+          -        HorizontalDivider(
+          -            modifier = Modifier.padding(horizontal = 16.dp),
+          -            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+          -        )
+          -
+          -        // Update Checker
+          -        SettingsSwitch(
+          -            title = stringResource(CoreR.string.settings_check_update_title),
+          -            summary = stringResource(CoreR.string.settings_check_update_summary),
+          -            checked = uiState.checkUpdateEnabled,
+          -            onCheckedChange = onToggleCheckUpdate
+          -        )
+          -
+          -        HorizontalDivider(
+          -            modifier = Modifier.padding(horizontal = 16.dp),
+          -            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+          -        )
+          -
+                   // Download Path
+                   SettingsArrow(
+                       title = stringResource(CoreR.string.settings_download_path_title),
+          diff --git a/app/core/src/main/AndroidManifest.xml b/app/core/src/main/AndroidManifest.xml
+          index 600bf98..20912e9 100644
+          --- a/app/core/src/main/AndroidManifest.xml
+          +++ b/app/core/src/main/AndroidManifest.xml
+          @@ -3,8 +3,8 @@
+               xmlns:tools="http://schemas.android.com/tools"
+               android:installLocation="internalOnly">
+           
+          -    <uses-permission android:name="android.permission.INTERNET" />
+          -    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+          +    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+          +    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+               <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+               <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/AppContext.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/AppContext.kt
+          index 73225ff..eb1a32d 100644
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/AppContext.kt
+          +++ b/app/core/src/main/java/com/topjohnwu/magisk/core/AppContext.kt
+          @@ -12,7 +12,6 @@ import android.system.Os
+           import androidx.profileinstaller.ProfileInstaller
+           import com.topjohnwu.magisk.core.base.UntrackedActivity
+           import com.topjohnwu.magisk.core.utils.LocaleSetting
+          -import com.topjohnwu.magisk.core.utils.NetworkObserver
+           import com.topjohnwu.magisk.core.utils.RootUtils
+           import com.topjohnwu.magisk.core.utils.ShellInit
+           import com.topjohnwu.superuser.Shell
+          @@ -36,7 +35,6 @@ object AppContext : ContextWrapper(null),
+           
+               private var ref = WeakReference<Activity>(null)
+               private lateinit var application: Application
+          -    private lateinit var networkObserver: NetworkObserver
+           
+               init {
+                   // Always log full stack trace with Timber
+          @@ -54,7 +52,6 @@ object AppContext : ContextWrapper(null),
+               }
+           
+               override fun onActivityStarted(activity: Activity) {
+          -        networkObserver.postCurrentState()
+               }
+           
+               override fun onActivityResumed(activity: Activity) {
+          @@ -94,7 +91,6 @@ object AppContext : ContextWrapper(null),
+                   // Pre-heat the shell ASAP
+                   Shell.getShell(null) {}
+           
+          -        networkObserver = NetworkObserver.init(this)
+                   if (!BuildConfig.DEBUG) {
+                       @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+                       GlobalScope.launch(Dispatchers.IO) {
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/Config.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/Config.kt
+          index cde22fd..00a5789 100644
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/Config.kt
+          +++ b/app/core/src/main/java/com/topjohnwu/magisk/core/Config.kt
+          @@ -85,7 +85,7 @@ object Config : PreferenceConfig, DBConfig {
+               var themeOrdinal by preference(Key.THEME_ORDINAL, 0)
+               var colorMode by preference(Key.COLOR_MODE, ColorMode.MONET_SYSTEM.value)
+           
+          -    private var checkUpdatePrefs by preference(Key.CHECK_UPDATES, true)
+          +    private var checkUpdatePrefs by preference(Key.CHECK_UPDATES, false)
+               private var localePrefs by preference(Key.LOCALE, "")
+               var doh by preference(Key.DOH, false)
+               var updateChannel by preference(Key.RELEASE_CHANNEL, Value.DEFAULT_CHANNEL)
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/JobService.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/JobService.kt
+          index b350462..0c7fc6f 100644
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/JobService.kt
+          +++ b/app/core/src/main/java/com/topjohnwu/magisk/core/JobService.kt
+          @@ -88,17 +88,8 @@ class JobService : BaseJobService() {
+               companion object {
+                   fun schedule(context: Context) {
+                       val scheduler = context.getSystemService<JobScheduler>() ?: return
+          -            if (Config.checkUpdate) {
+          -                val cmp = JobService::class.java.cmp(context.packageName)
+          -                val info = JobInfo.Builder(Const.ID.CHECK_UPDATE_JOB_ID, cmp)
+          -                    .setPeriodic(TimeUnit.HOURS.toMillis(12))
+          -                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+          -                    .setRequiresDeviceIdle(true)
+          -                    .build()
+          -                scheduler.schedule(info)
+          -            } else {
+          -                scheduler.cancel(Const.ID.CHECK_UPDATE_JOB_ID)
+          -            }
+          +            // sky fork: no update job; cancel one left by an earlier install
+          +            scheduler.cancel(Const.ID.CHECK_UPDATE_JOB_ID)
+                   }
+               }
+           }
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/di/Networking.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/di/Networking.kt
+          index 1c262e1..cf52d4c 100644
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/di/Networking.kt
+          +++ b/app/core/src/main/java/com/topjohnwu/magisk/core/di/Networking.kt
+          @@ -2,80 +2,18 @@ package com.topjohnwu.magisk.core.di
+           
+           import android.content.Context
+           import com.squareup.moshi.Moshi
+          -import com.topjohnwu.magisk.ProviderInstaller
+          -import com.topjohnwu.magisk.core.BuildConfig
+          -import com.topjohnwu.magisk.core.Config
+           import com.topjohnwu.magisk.core.model.DateTimeAdapter
+          -import com.topjohnwu.magisk.core.utils.LocaleSetting
+          -import okhttp3.Cache
+          -import okhttp3.ConnectionSpec
+          -import okhttp3.Dns
+          -import okhttp3.HttpUrl.Companion.toHttpUrl
+           import okhttp3.OkHttpClient
+          -import okhttp3.dnsoverhttps.DnsOverHttps
+          -import okhttp3.logging.HttpLoggingInterceptor
+           import retrofit2.Retrofit
+           import retrofit2.converter.moshi.MoshiConverterFactory
+           import retrofit2.converter.scalars.ScalarsConverterFactory
+          -import java.io.File
+          -import java.net.InetAddress
+          -import java.net.UnknownHostException
+          +import java.io.IOException
+           
+          -private class DnsResolver(client: OkHttpClient) : Dns {
+          -
+          -    private val doh by lazy {
+          -        DnsOverHttps.Builder().client(client)
+          -            .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
+          -            .bootstrapDnsHosts(listOf(
+          -                InetAddress.getByName("162.159.36.1"),
+          -                InetAddress.getByName("162.159.46.1"),
+          -                InetAddress.getByName("1.1.1.1"),
+          -                InetAddress.getByName("1.0.0.1"),
+          -                InetAddress.getByName("2606:4700:4700::1111"),
+          -                InetAddress.getByName("2606:4700:4700::1001"),
+          -                InetAddress.getByName("2606:4700:4700::0064"),
+          -                InetAddress.getByName("2606:4700:4700::6400")
+          -            ))
+          -            .resolvePrivateAddresses(true)  /* To make PublicSuffixDatabase never used */
+          -            .build()
+          -    }
+          -
+          -    override fun lookup(hostname: String): List<InetAddress> {
+          -        if (Config.doh) {
+          -            try {
+          -                return doh.lookup(hostname)
+          -            } catch (e: UnknownHostException) {}
+          -        }
+          -        return Dns.SYSTEM.lookup(hostname)
+          -    }
+          -}
+          -
+          -
+          -fun createOkHttpClient(context: Context): OkHttpClient {
+          -    val appCache = Cache(File(context.cacheDir, "okhttp"), 10 * 1024 * 1024)
+          -    val builder = OkHttpClient.Builder().cache(appCache)
+          -
+          -    if (BuildConfig.DEBUG) {
+          -        builder.addInterceptor(HttpLoggingInterceptor().apply {
+          -            level = HttpLoggingInterceptor.Level.BASIC
+          -        })
+          -    } else {
+          -        builder.connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+          -    }
+          -
+          -    builder.dns(DnsResolver(builder.build()))
+          -
+          -    builder.addInterceptor { chain ->
+          -        val request = chain.request().newBuilder()
+          -        request.header("User-Agent", "Magisk/${BuildConfig.APP_VERSION_CODE}")
+          -        request.header("Accept-Language", LocaleSetting.instance.currentLocale.toLanguageTag())
+          -        chain.proceed(request.build())
+          -    }
+          -
+          -    ProviderInstaller.install(context)
+          -
+          -    return builder.build()
+          -}
+          +// sky fork: offline build. Every request is refused before any DNS lookup or socket.
+          +fun createOkHttpClient(context: Context): OkHttpClient =
+          +    OkHttpClient.Builder()
+          +        .addInterceptor { throw IOException("Networking is removed in this build") }
+          +        .build()
+           
+           fun createMoshiConverterFactory(): MoshiConverterFactory {
+               val moshi = Moshi.Builder().add(DateTimeAdapter()).build()
+          diff --git a/app/core/src/main/java/com/topjohnwu/magisk/core/utils/NetworkObserver.kt b/app/core/src/main/java/com/topjohnwu/magisk/core/utils/NetworkObserver.kt
+          deleted file mode 100644
+          index 2e0a839..0000000
+          --- a/app/core/src/main/java/com/topjohnwu/magisk/core/utils/NetworkObserver.kt
+          +++ /dev/null
+          @@ -1,74 +0,0 @@
+          -package com.topjohnwu.magisk.core.utils
+          -
+          -import android.content.BroadcastReceiver
+          -import android.content.Context
+          -import android.content.Intent
+          -import android.content.IntentFilter
+          -import android.net.ConnectivityManager
+          -import android.net.Network
+          -import android.net.NetworkCapabilities
+          -import android.net.NetworkRequest
+          -import android.os.PowerManager
+          -import androidx.collection.ArraySet
+          -import androidx.core.content.getSystemService
+          -import com.topjohnwu.magisk.core.Info
+          -import com.topjohnwu.magisk.core.ktx.registerRuntimeReceiver
+          -
+          -class NetworkObserver(context: Context) {
+          -    private val manager = context.getSystemService<ConnectivityManager>()!!
+          -
+          -    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+          -        private val activeList = ArraySet<Network>()
+          -
+          -        override fun onAvailable(network: Network) {
+          -            activeList.add(network)
+          -            postValue(true)
+          -        }
+          -        override fun onLost(network: Network) {
+          -            activeList.remove(network)
+          -            postValue(!activeList.isEmpty())
+          -        }
+          -    }
+          -
+          -    private val receiver = object : BroadcastReceiver() {
+          -        private fun Context.isIdleMode(): Boolean {
+          -            val pwm = getSystemService<PowerManager>() ?: return true
+          -            val isIgnoringOptimizations = pwm.isIgnoringBatteryOptimizations(packageName)
+          -            return pwm.isDeviceIdleMode && !isIgnoringOptimizations
+          -        }
+          -        override fun onReceive(context: Context, intent: Intent) {
+          -            if (context.isIdleMode()) {
+          -                postValue(false)
+          -            } else {
+          -                postCurrentState()
+          -            }
+          -        }
+          -    }
+          -
+          -    init {
+          -        val request = NetworkRequest.Builder()
+          -            .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          -            .build()
+          -        manager.registerNetworkCallback(request, networkCallback)
+          -        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+          -        context.applicationContext.registerRuntimeReceiver(receiver, filter)
+          -    }
+          -
+          -    fun postCurrentState() {
+          -        postValue(
+          -            manager.getNetworkCapabilities(manager.activeNetwork)
+          -                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+          -        )
+          -    }
+          -
+          -    private fun postValue(b: Boolean) {
+          -        Info.resetUpdate()
+          -        Info.isConnected.postValue(b)
+          -    }
+          -
+          -    companion object {
+          -        fun init(context: Context): NetworkObserver {
+          -            return NetworkObserver(context).apply { postCurrentState() }
+          -        }
+          -    }
+          -}
+          SKY_EOF_2
+      - name: Write the recovery installer
+        run: |
+          cat > skyrepo/sky/recovery/META-INF/com/google/android/update-binary <<'SKY_EOF_3'
+          #!/sbin/sh
+          # Magisk for the sky TEST ROM only. Patches /roms/test1/boot.img on cust. Never writes a partition
+          # other than the cust filesystem, and never touches /data. Rename the zip to *uninstall* to undo.
+          OUTFD=$2 ZIP=$3
+          T=${SKY_TMP:-/tmp}/skymagisk
+          ui() { echo -e "ui_print $1\nui_print" >> /proc/self/fd/$OUTFD; }
+          mounted=
+          done_() { cd /; [ -n "$mounted" ] && { rm -f $C/roms/test1/boot.img.new $C/multiboot/boot.cfg.new; sync; umount $C; }; rm -rf $T; }
+          die() { ui "! $1"; ui "! Stopped."; done_; exit 1; }
+          rm -rf $T; mkdir -p $T/w || die "no temp space"
+          unzip -q -o "$ZIP" 'bin/*' -d $T || die "cannot unzip"
+          chmod 755 $T/bin/*
+          B=$T/bin BB=$T/bin/busybox
+          [ "$(getprop ro.product.device)" = sky ] || die "this recovery does not report sky"
+          [ -z "$(getprop ro.boot.sky_loader)" ] || die "booted through the test entry; use the main recovery"
+          
+          C=${SKY_CUST:-$T/cust}
+          if [ -z "$SKY_CUST" ]; then
+            mkdir -p $C
+            mount -t ext4 /dev/block/by-name/cust $C || die "cannot mount cust (unmount it in recovery first)"
+            mounted=1
+          fi
+          IMG=$C/roms/test1/boot.img CFG=$C/multiboot/boot.cfg BAK=$C/roms/test1/boot.img.nomagisk
+          [ -f $IMG ] && [ -f $CFG ] || die "no test ROM on cust"
+          [ "$($BB grep -cE '^[[:space:]]*sum_ramdisk[[:space:]]' $CFG)" = 1 ] || die "expected one sum_ramdisk line in boot.cfg"
+          
+          u32() { $BB od -An -tu4 -j $2 -N 4 "$1" | $BB tr -d ' '; }
+          up() { echo $(( ($1 + 4095) / 4096 * 4096 )); }
+          sum() { # $1 image: the loader's ramdisk checksum
+            k=$(u32 $1 8); r=$(u32 $1 12)
+            $BB dd if=$1 bs=4096 skip=$(( 1 + $(up $k) / 4096 )) count=$(( $(up $r) / 4096 )) 2>/dev/null |
+              $BB head -c $r > $T/rd
+            $BB head -c $(( (4 - r % 4) % 4 )) /dev/zero >> $T/rd
+            $BB od -An -v -tu4 $T/rd | $BB awk '{for(i=1;i<=NF;i++) h=(h*31+$i)%4294967296} END{printf "%04X%04X", int(h/65536), h%65536}'
+          }
+          install() { # $1 new image: both files are written and compared before either rename
+            s=$(sum $1)
+            $BB sed "s/^\([[:space:]]*sum_ramdisk[[:space:]]*\)[0-9A-Fa-f]*/\1$s/" $CFG > $T/boot.cfg
+            cp $1 $IMG.new && cmp -s $1 $IMG.new && cp $T/boot.cfg $CFG.new && cmp -s $T/boot.cfg $CFG.new ||
+              die "cannot write cust (full?); old files kept"
+            sync; mv $IMG.new $IMG && mv $CFG.new $CFG || die "rename failed; run again"
+          }
+          
+          case "$($BB basename "$ZIP")" in *uninstall*)
+            [ -f $BAK ] || die "no saved copy"
+            install $BAK; ui "- Magisk removed from the test ROM"; done_; exit 0 ;;
+          esac
+          
+          cp $B/magiskboot $B/magiskinit $B/magisk $B/init-ld $B/boot_patch.sh $B/util_functions.sh $T/w/
+          cp $IMG $T/w/boot.img || die "cannot read the test boot.img"
+          cd $T/w
+          mb() { ./magiskboot "$@" >/dev/null 2>&1; }
+          
+          # the init under Magisk must be the sky init, with the main ROM protections
+          mb unpack boot.img || die "cannot unpack boot.img"
+          mb cpio ramdisk.cpio test; st=$?
+          [ $st -le 1 ] || die "ramdisk patched by something unknown"
+          [ $st = 1 ] && { mb cpio ramdisk.cpio restore || die "cannot undo old Magisk"; }
+          clean=$st
+          mb cpio ramdisk.cpio "extract init orig_init" || die "no /init"
+          $BB grep -q "sky: device setup failed" orig_init || die "/init is not the sky init"
+          $BB grep -q "/system/bin/init" orig_init || die "Magisk cannot hook this init"
+          mb cpio ramdisk.cpio "extract system/etc/ramdisk/build.prop prop" &&
+            $BB grep -qx "ro.gsid.image_running=1" prop || die "lock screen protection missing: run Change init first"
+          [ $st = 0 ] && { cp boot.img $BAK.new && mv $BAK.new $BAK || die "cannot save a copy on cust"; }
+          [ $clean = 1 ] && { mb repack boot.img clean.img && mv clean.img boot.img || die "cannot rebuild a clean image"; }
+          rm -f ramdisk.cpio kernel dtb orig_init prop
+          
+          
+          ui "- Patching the test ROM's boot.img"
+          (
+            export OUTFD BOOTMODE=false SOURCEDMODE=1 KEEPVERITY=true KEEPFORCEENCRYPT=true
+            export PATCHVBMETAFLAG=false RECOVERYMODE=false LEGACYSAR=false PREINITDEVICE=
+            . ./util_functions.sh
+            ui_print() { ui "$1"; }
+            abort() { ui "$1"; exit 1; }
+            dos2unix() { $BB tr -d '\r'; }
+            set -- boot.img
+            . ./boot_patch.sh
+          ) || die "Magisk's patcher failed; nothing written"
+          [ -f new-boot.img ] || die "no patched image"
+          
+          # in rom, after boot, point real partitions at /dev/null (only names this phone has),
+          # in every by-name folder: Magisk and others also reach them through bootdevice/ and platform/
+          BN=${SKY_BYNAME:-/dev/block/by-name}
+          DIRS=$BN
+          if [ -z "$SKY_BYNAME" ]; then
+            for d in /dev/block/bootdevice/by-name /dev/block/platform/*/by-name /dev/block/platform/*/*/by-name; do
+              [ -d $d ] && DIRS="$DIRS $d"
+            done
+          fi
+          { echo "on property:sys.boot_completed=1"
+            for n in boot init_boot vendor_boot dtbo vbmeta vbmeta_system vbmeta_vendor recovery \
+                     xbl xbl_config abl tz hyp devcfg uefi aop keymaster cust super userdata metadata persist; do
+              for p in $n ${n}_a ${n}_b; do
+                [ -e $BN/$p ] || continue
+                for d in $DIRS; do
+                  echo "    rm $d/$p"
+                  echo "    symlink /dev/null $d/$p"
+                done
+              done
+            done; } > sky.rc
+          $BB grep -q "by-name/boot_a$" sky.rc || die "cannot list the partitions; guard not built"
+          rm -f ramdisk.cpio kernel dtb
+          mb unpack new-boot.img && mb cpio ramdisk.cpio "add 0644 overlay.d/sky.rc sky.rc" &&
+            mb repack new-boot.img guarded.img && mv guarded.img new-boot.img || die "cannot add the guard"
+          rm -f ramdisk.cpio kernel dtb
+          
+          # trim to header + kernel + ramdisk, drop the old signature
+          end=$(( 4096 + $(up $(u32 new-boot.img 8)) + $(up $(u32 new-boot.img 12)) ))
+          $BB dd if=new-boot.img of=out.img bs=4096 count=$(( end / 4096 )) 2>/dev/null
+          $BB dd if=/dev/zero of=out.img bs=1 seek=1580 count=4 conv=notrunc 2>/dev/null
+          k=$(u32 boot.img 8)
+          [ "$(u32 out.img 8)" = "$k" ] || die "kernel size changed"
+          $BB cmp -s -n $(( 4096 + k )) -i 4096 boot.img out.img 2>/dev/null ||
+            [ "$($BB dd if=boot.img bs=4096 skip=1 2>/dev/null | $BB head -c $k | $BB md5sum)" = \
+              "$($BB dd if=out.img bs=4096 skip=1 2>/dev/null | $BB head -c $k | $BB md5sum)" ] || die "kernel changed"
+          install out.img
+          ui "- CANCEL any \"additional setup\" prompt in rom."
+          ui "- Done. Pick rom, then install the Magisk 31.1 app there."
+          ui "- In rom NEVER use Direct Install or Restore Images."
+          done_
+          exit 0
+          SKY_EOF_3
+          cat > skyrepo/sky/recovery/META-INF/com/google/android/updater-script <<'SKY_EOF_4'
+          #MAGISK
+          SKY_EOF_4
+          cat > skyrepo/sky/recovery/README.txt <<'SKY_EOF_5'
+          UNOFFICIAL Magisk 31.1 installer for the Xiaomi sky (SM4450) TEST ROM of a sky loader dual boot.
+          EXPERIMENTAL. This fork version is NOT compiled or run end to end, not even with fake boot images,
+          and has NOT been run in any recovery or on any phone.
+          Not made or supported by the Magisk project. Do not report problems to them.
+          
+          DANGER
+          - Booting a test ROM has locked a main ROM out before, and the data had to be wiped. The fix for
+            that is also unproven on a phone. Back up everything off the phone first.
+          - The guard stops accidents only. Root can still write any partition.
+          - Never factory reset, "wipe data" or run an OTA in the test ROM.
+          
+          NEEDS
+          sky, the loader set up with a test ROM on cust (patched sky init, /roms/test1/boot.img), and a
+          recovery on the main side. Nothing else is supported. Never flash this through the test entry.
+          
+          INSTALL
+          1. Flash this zip in recovery.
+          2. Boot rom. CANCEL any "additional setup" prompt. Install sky-magisk-app.apk from this release (NOT the official app).
+          3. Check both show /dev/null:
+             su -c 'ls -l /dev/block/by-name/boot_a /dev/block/by-name/userdata'
+             If not, do not touch Direct Install, Restore Images or Uninstall in the app.
+          
+          UNINSTALL
+          Add "uninstall" to the zip's file name and flash it. Do this before Change init or a kernel zip.
+          
+          SOURCE AND LICENCE
+          GPLv3, see LICENSE. Built from https://github.com/topjohnwu/Magisk/tree/v31.1 plus sky-app.patch, sky-contain.patch and sky-offline.patch.
+          The installer is META-INF/com/google/android/update-binary (a shell script, this is its source).
+          
+          CONTAINMENT (not a sandbox)
+          Magisk never picks a pre-init partition, its scripts never write an image to a device, and the
+          reboot menu has no recovery, download or EDL entry. The app has no network permission.
+          Root in the test ROM can still write any partition, and modules can do anything root can.
+          The guard starts only when boot completes, and does not cover raw /dev/block/sdXN nodes.
+          Module sepolicy.rule files are NOT applied early, because there is no pre-init partition.
+          
+          APP CHANGES
+          Module flashing and image patching ask for a safety PIN: 676769 (public, stops accidents only).
+          Direct Install, inactive slot install, Restore Images and Uninstall are disabled.
+          Do not update to the official app; it has none of this.
+          SKY_EOF_5
+          cp LICENSE skyrepo/sky/recovery/LICENSE
+      - name: Apply patches (stops if a new tag no longer matches)
+        run: |
+          for p in app contain offline; do git apply -v skyrepo/sky/sky-$p.patch; done
+          echo "version=${TAG#v}-sky" > config.prop
+      - uses: ./.github/actions/setup
+      - name: Build
+        run: ./build.py -vr all
+      - name: Check the APK has no network permission
+        run: |
+          aapt=$(ls $ANDROID_HOME/build-tools/*/aapt2 | tail -1)
+          perms=$($aapt dump permissions out/app-release.apk)
+          echo "$perms" | grep -q REQUEST_INSTALL_PACKAGES
+          if echo "$perms" | grep -E 'INTERNET|ACCESS_NETWORK_STATE'; then exit 1; fi
+      - name: Package
+        run: |
+          mkdir -p pack release
+          cp -r skyrepo/sky/recovery/. pack/
+          unzip -j -o out/app-release.apk assets/boot_patch.sh assets/util_functions.sh 'lib/arm64-v8a/*' -d pack/bin
+          for f in busybox magiskboot magiskinit magisk init-ld; do mv pack/bin/lib$f.so pack/bin/$f; done
+          rm -f pack/bin/*.so
+          (cd pack && zip -qr "../release/sky-magisk-${TAG#v}.zip" .)
+          cp out/app-release.apk release/sky-magisk-app.apk
+          cp skyrepo/sky/*.patch pack/LICENSE release/
+          (cd release && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sky-magisk-release
+          path: release
